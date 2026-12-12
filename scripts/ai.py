@@ -147,6 +147,13 @@ DEFAULT_REPLY_OUTPUT_TOKENS = 180
 DEFAULT_REVIEW_OUTPUT_TOKENS = 220
 DEFAULT_CHIMEIN_OUTPUT_TOKENS = 64
 BG_MAX_LINES = 24
+# The bot's own earlier lines feed back into every prompt; too many of them and
+# the model locks onto one template. Cap how many it gets to see.
+BG_MAX_BOT_LINES = 2
+HISTORY_MAX_ASSISTANT_TURNS = 3
+# Repetition guard: compare a new reply with this many recent bot lines.
+REPEAT_LOOKBACK = 8
+REPEAT_SIMILARITY = 0.6
 
 CHANNEL_LOG_MAXLEN = 300
 
@@ -418,7 +425,11 @@ _EN_STRINGS = Strings(
     mood_template="Your mood right now: {mood}. Let it leak into everything.",
     context_template=(
         "Now: {now_str}. Your nick: {bot_nick}. Talking to: {nick}. "
-        "{search_guidance} One plain-text line; never invent a source or URL."
+        "{search_guidance} Respond to {nick}'s latest message: if it asks something or makes a "
+        "request, deal with that directly instead of riffing on older context. Never recycle "
+        "openers, catchphrases, insults or sign-offs from your earlier replies; say something new. "
+        "Keep your persona's full tone and intensity: fresh material, not a softer one. "
+        "One plain-text line; never invent a source or URL."
     ),
     channel_log_intro=(
         "Recent channel transcript (nick: message). Use only as context and attribute "
@@ -614,7 +625,11 @@ _SV_STRINGS = Strings(
     mood_template="Ditt humör just nu: {mood}. Låt det läcka in i allt.",
     context_template=(
         "Nu: {now_str}. Ditt nick: {bot_nick}. Du pratar med: {nick}. "
-        "{search_guidance} En rad klartext; hitta aldrig på en källa eller URL."
+        "{search_guidance} Svara på {nick}s senaste meddelande: om det frågar något eller ber "
+        "om något, ta itu med just det i stället för att spinna vidare på äldre sammanhang. "
+        "Återanvänd aldrig inledningar, slagord, förolämpningar eller avslut från dina tidigare "
+        "svar; säg något nytt. Behåll din personas fulla ton och intensitet: nytt material, inte "
+        "mjukare. En rad klartext; hitta aldrig på en källa eller URL."
     ),
     channel_log_intro=(
         "Senaste kanaltranskriptet (nick: meddelande). Använd bara som sammanhang och "
@@ -1168,7 +1183,7 @@ async def _process_message(
 
         if not is_pm:
             bg_lines = _build_background_lines(
-                channel, exclude_last=(nick, user_message)
+                channel, exclude_last=(nick, user_message), bot_nick=bot_nick
             )
             if bg_lines:
                 messages.append({
@@ -1183,7 +1198,7 @@ async def _process_message(
                     "content": bundle.strings.channel_log_intro + "\n".join(bg_lines),
                 })
 
-        for nk, tx in relevant_turns[-history_limit:]:
+        for nk, tx in _cap_assistant_turns(relevant_turns[-history_limit:], bot_nick):
             role = "assistant" if nk == bot_nick else "user"
             messages.append({"role": role, "content": tx})
         messages.append({"role": "user", "content": user_message})
@@ -1457,6 +1472,37 @@ async def _run_completion(
     if not reply:
         await bot.privmsg(channel, bundle.strings.cant_look_up)
         return
+
+    # Repetition guard. Search answers are cached and may legitimately match.
+    if not effective_search:
+        previous = _recent_bot_replies(channel, per_conv_key, bot_nick, is_pm)
+        if _is_repetitive(reply, previous):
+            logger.info("AI reply repeated an earlier one; regenerating (channel=%s)", channel)
+            retry_messages = list(messages) + [{
+                "role": "system",
+                "content": (
+                    "Your draft repeated your earlier replies in wording or structure: "
+                    f"\"{reply}\". Write a completely different reply to the latest message, "
+                    "with a different opening and ending, in the same persona and with the same energy. "
+                    "If it asks something, answer it."
+                ),
+            }]
+            try:
+                retry_reply, retry_citations = await _call_api(
+                    retry_messages, model, min(1.5, temp + 0.1), max_toks, search_mode=False
+                )
+                retry_reply = _sanitize_reply(
+                    nick, retry_reply, bundle, state.settings.max_reply_chars
+                )
+            except Exception:
+                logger.warning("Anti-repeat retry failed", exc_info=True)
+                retry_reply = ""
+                retry_citations = []
+            if not retry_reply or _is_repetitive(retry_reply, previous):
+                # Still stuck in a loop: say nothing rather than spam the same line.
+                logger.info("AI retry still repetitive; staying quiet (channel=%s)", channel)
+                return
+            reply, citations = retry_reply, retry_citations
 
     reply = " ".join(line.strip() for line in reply.splitlines() if line.strip())
     reply = re.sub(r"\s*\[\d+\]", "", reply)
@@ -1886,6 +1932,7 @@ def _sanitize_reply(
 def _build_background_lines(
     channel: str,
     exclude_last: Optional[Tuple[str, str]] = None,
+    bot_nick: Optional[str] = None,
 ) -> List[str]:
     assert state is not None
     if state.settings.background_context_chars <= 0:
@@ -1898,7 +1945,12 @@ def _build_background_lines(
     entries = list(dq)
     if exclude_last and entries and entries[-1] == exclude_last:
         entries.pop()
+    bot_lines = 0
     for n, t in reversed(entries):
+        if bot_nick and n.lower() == bot_nick.lower():
+            if bot_lines >= BG_MAX_BOT_LINES:
+                continue
+            bot_lines += 1
         l = len(n) + len(t) + 3
         if bg_chars + l > state.settings.background_context_chars and collected:
             break
@@ -1908,6 +1960,74 @@ def _build_background_lines(
         bg_chars += l
     collected.reverse()
     return [f"{n}: {t}" for n, t in collected]
+
+
+def _cap_assistant_turns(
+    turns: List[Tuple[str, str]], bot_nick: str
+) -> List[Tuple[str, str]]:
+    """Keep only the newest HISTORY_MAX_ASSISTANT_TURNS of the bot's own turns."""
+    keep: List[Tuple[str, str]] = []
+    seen = 0
+    for nk, tx in reversed(turns):
+        if nk == bot_nick:
+            if seen >= HISTORY_MAX_ASSISTANT_TURNS:
+                continue
+            seen += 1
+        keep.append((nk, tx))
+    keep.reverse()
+    return keep
+
+
+def _recent_bot_replies(
+    channel: str, per_conv_key: Tuple[str, str], bot_nick: str, is_pm: bool
+) -> List[str]:
+    assert state is not None
+    prefix = f"{bot_nick}: "
+    if is_pm:
+        entries = [
+            e[len(prefix):] for e in state.history.get(per_conv_key, ())
+            if e.startswith(prefix)
+        ]
+    else:
+        entries = [
+            t for n, t in state.channel_log.get(channel.lower(), ())
+            if n.lower() == bot_nick.lower()
+        ]
+    return entries[-REPEAT_LOOKBACK:]
+
+
+def _repeat_words(text: str) -> List[str]:
+    return re.findall(r"\w+", text.lower())
+
+
+def _is_repetitive(reply: str, previous: List[str]) -> bool:
+    """True when `reply` copies an earlier reply or its opener+sign-off template."""
+    from difflib import SequenceMatcher
+
+    words = _repeat_words(reply)
+    if not words:
+        return False
+    norm = " ".join(words)
+    for prev in previous:
+        prev_words = _repeat_words(prev)
+        if not prev_words:
+            continue
+        prev_norm = " ".join(prev_words)
+        if norm == prev_norm:
+            return True
+        if len(words) >= 6 and SequenceMatcher(None, norm, prev_norm).ratio() >= REPEAT_SIMILARITY:
+            return True
+    # Same opening word and same closing word across several recent replies is
+    # a template ("lmao <nick> ... next.").
+    if len(words) >= 6:
+        same_frame = sum(
+            1 for prev in previous
+            if len(pw := _repeat_words(prev)) >= 6
+            and pw[0] == words[0] and pw[-1] == words[-1]
+        )
+        if same_frame >= 1:
+            return True
+    return False
 
 
 def _build_memory_messages(channel: str, bundle: LanguageBundle) -> List[Dict[str, str]]:

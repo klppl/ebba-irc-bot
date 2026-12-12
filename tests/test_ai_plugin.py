@@ -731,3 +731,25 @@ class DossierTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RepetitionGuardTests(unittest.TestCase):
+    def test_detects_template_and_near_duplicates(self):
+        prev = [
+            "lmao rekku still lying about that mirror like his high fat cope hides the gut. next.",
+        ]
+        self.assertTrue(ai._is_repetitive(prev[0], prev))
+        self.assertTrue(ai._is_repetitive(
+            "lmao alx keeps spamming the exact same request like the betrayer u are. next.", prev
+        ))
+        self.assertFalse(ai._is_repetitive(
+            "phones have had front cameras since 2003, fair point rekku", prev
+        ))
+        self.assertFalse(ai._is_repetitive("lol", prev))
+
+    def test_cap_assistant_turns_keeps_newest(self):
+        turns = [("ebba", f"r{i}") if i % 2 else ("bob", f"u{i}") for i in range(10)]
+        capped = ai._cap_assistant_turns(turns, "ebba")
+        bot = [t for n, t in capped if n == "ebba"]
+        self.assertEqual(bot, ["r5", "r7", "r9"])
+        self.assertEqual(len([1 for n, _ in capped if n == "bob"]), 5)
