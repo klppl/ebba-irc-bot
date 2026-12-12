@@ -234,7 +234,8 @@ class AIPluginDatabaseTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"core.utils": fake_utils}):
             settings = ai._settings_from_config(object())
 
-        self.assertEqual(settings.model, "grok-4.20-0309-reasoning")
+        self.assertEqual(settings.model, "grok-4.20-0309-non-reasoning")
+        self.assertEqual(settings.search_model, "grok-4.20-0309-reasoning")
         self.assertTrue(settings.enabled)
 
     def test_blank_grok_model_uses_balanced_quality_defaults(self):
@@ -249,7 +250,9 @@ class AIPluginDatabaseTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"core.utils": fake_utils}):
             settings = ai._settings_from_config(object())
 
-        self.assertEqual(settings.model, "grok-4.20-0309-reasoning")
+        self.assertEqual(settings.model, "grok-4.20-0309-non-reasoning")
+        self.assertEqual(settings.search_model, "grok-4.20-0309-reasoning")
+        self.assertEqual(settings.temperature, 1.0)
         self.assertEqual(settings.reasoning_effort, "low")
         self.assertEqual(settings.grok_reasoning_effort, "low")
         self.assertEqual(settings.language, "sv")
@@ -589,6 +592,141 @@ class AIPluginAsyncTests(unittest.IsolatedAsyncioTestCase):
         for target, part in bot.sent:
             wire = f"PRIVMSG {target} :{part}\r\n".encode("utf-8")
             self.assertLessEqual(len(wire), 512)
+
+
+class DossierTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        ai.state = ai.AIState(
+            settings=ai.AISettings(
+                api_key="test", provider="grok",
+                model="grok-4.20-0309-non-reasoning", enabled=True,
+            ),
+            db_path=Path(self.temp_dir.name) / "ai.sqlite3",
+        )
+        ai._init_db()
+
+    async def asyncTearDown(self):
+        if ai.state is not None:
+            for task in list(ai.state.background_tasks):
+                task.cancel()
+        ai.state = None
+        await asyncio.sleep(0)
+        self.temp_dir.cleanup()
+
+    def test_explicit_model_does_not_swap_for_search(self):
+        fake_utils = types.ModuleType("core.utils")
+        fake_utils.get_plugin_config = lambda bot, name: {
+            "provider": "grok", "model": "grok-4.7", "api_key": "test",
+        }
+        with mock.patch.dict(sys.modules, {"core.utils": fake_utils}):
+            settings = ai._settings_from_config(object())
+        self.assertEqual(settings.model, "grok-4.7")
+        self.assertEqual(settings.search_model, "")
+
+    def test_parse_keeps_only_present_nicks_and_strips_urls(self):
+        reply = (
+            '```json\n{"facts":[{"nick":"Sam","fact":"puts ketchup on pasta https://x.co/1"},'
+            '{"nick":"ghost","fact":"never said anything"},'
+            '{"nick":"sam","fact":"puts ketchup on pasta"},'
+            '{"nick":"alex","fact":"x"}]}\n```'
+        )
+        facts = ai._parse_dossier_reply(reply, {"sam", "alex"})
+        self.assertEqual(facts, [("sam", "puts ketchup on pasta")])
+        self.assertEqual(ai._parse_dossier_reply("no json here", {"sam"}), [])
+
+    def test_facts_dedupe_and_cap_per_nick(self):
+        ai._db_add_dossier_facts("#Room", [("sam", "fact 0"), ("sam", "FACT 0")])
+        self.assertEqual(ai._db_get_dossier("#room", ["sam"]), {"sam": ["fact 0"]})
+        with mock.patch.object(ai, "DOSSIER_MAX_PER_NICK", 3):
+            ai._db_add_dossier_facts("#room", [("sam", f"fact {i}") for i in range(1, 6)])
+        self.assertEqual(
+            ai._db_get_dossier("#room", ["sam"])["sam"], ["fact 3", "fact 4", "fact 5"]
+        )
+        self.assertEqual(ai._db_get_dossier("#other", ["sam"]), {})
+
+    def test_prompt_includes_speaker_and_mentioned_nicks(self):
+        ai._db_add_dossier_facts("#room", [
+            ("sam", "thinks tabs are a human right"),
+            ("alex", "lost an argument to a toaster"),
+            ("kim", "unrelated"),
+        ])
+        mentioned = ai._nicks_in_text("#room", "what do you think about alex?")
+        self.assertEqual(mentioned, ["alex"])
+        msgs = ai._build_dossier_messages("#room", ["sam"] + mentioned, ai._EN_BUNDLE)
+        self.assertEqual(len(msgs), 1)
+        content = msgs[0]["content"]
+        self.assertIn("sam: thinks tabs", content)
+        self.assertIn("alex: lost an argument", content)
+        self.assertNotIn("kim", content)
+        self.assertLess(content.index("sam:"), content.index("alex:"))
+
+    async def test_forgetme_wipes_and_blocks_new_facts(self):
+        class Bot:
+            nickname = "ebba"
+            prefix = "."
+
+            def __init__(self):
+                self.sent = []
+
+            async def privmsg(self, target, text):
+                self.sent.append((target, text))
+
+        ai._db_add_dossier_facts("#room", [("sam", "eats soup with a fork")])
+        bot = Bot()
+        await ai._cmd_forgetme(bot, "Sam!~u@h", "#room", [], False)
+        self.assertEqual(ai._db_get_dossier("#room", ["sam"]), {})
+        self.assertIn("sam", ai.state.dossier_optout)
+        self.assertEqual(ai._build_dossier_messages("#room", ["sam"], ai._EN_BUNDLE), [])
+
+        for i in range(6):
+            ai.state.channel_log.setdefault("#room", ai.deque()).append(("Sam", f"line {i}"))
+        with mock.patch.object(ai, "_call_api", mock.AsyncMock()) as call:
+            await ai._extract_dossier(bot, "#room", ai._EN_BUNDLE)
+        call.assert_not_called()
+
+        await ai._cmd_rememberme(bot, "Sam!~u@h", "#room", [], False)
+        self.assertNotIn("sam", ai.state.dossier_optout)
+
+    async def test_extraction_stores_facts_from_transcript(self):
+        class Bot:
+            nickname = "ebba"
+
+        log = ai.state.channel_log.setdefault("#room", ai.deque())
+        for i in range(5):
+            log.append(("sam", f"pineapple pizza is elite {i}"))
+        log.append(("ebba", "no"))
+        reply = '{"facts":[{"nick":"sam","fact":"defends pineapple pizza"},{"nick":"ebba","fact":"self"}]}'
+        with mock.patch.object(ai, "_call_api", mock.AsyncMock(return_value=(reply, []))) as call:
+            await ai._extract_dossier(Bot(), "#room", ai._EN_BUNDLE)
+        call.assert_awaited_once()
+        self.assertEqual(
+            ai._db_get_dossier("#room", ["sam", "ebba"]), {"sam": ["defends pineapple pizza"]}
+        )
+        self.assertNotIn("#room", ai.state.dossier_inflight)
+
+    async def test_activity_triggers_extraction_after_threshold(self):
+        class Bot:
+            nickname = "ebba"
+
+        with mock.patch.object(ai, "DOSSIER_EXTRACT_EVERY", 3), mock.patch.object(
+            ai, "_extract_dossier", mock.AsyncMock()
+        ) as extract:
+            for _ in range(2):
+                ai._note_dossier_activity(Bot(), "#room", ai._EN_BUNDLE)
+            self.assertEqual(len(ai.state.background_tasks), 0)
+            ai._note_dossier_activity(Bot(), "#room", ai._EN_BUNDLE)
+            # Within the min interval, a second burst does not re-trigger.
+            for _ in range(3):
+                ai._note_dossier_activity(Bot(), "#room", ai._EN_BUNDLE)
+            await asyncio.sleep(0)
+        self.assertEqual(extract.await_count, 1)
+
+    def test_mood_is_stable_within_a_window(self):
+        a = ai._build_mood_messages("#room", ai._SV_BUNDLE)
+        b = ai._build_mood_messages("#room", ai._SV_BUNDLE)
+        self.assertEqual(a, b)
+        self.assertTrue(a[0]["content"].startswith("Ditt humör"))
 
 
 if __name__ == "__main__":

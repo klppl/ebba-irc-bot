@@ -46,3 +46,16 @@ request_timeout_secs: 10
 #     api_attempts: 2
 #     failure_threshold: 5
 #     failure_cooldown_secs: 60
+#
+# Unhinged Grok configuration (the key may instead be set in XAI_API_KEY):
+# plugins:
+#   ai:
+#     enabled: true
+#     provider: grok
+#     api_key: ""
+#     model: ""              # blank -> grok-4.20-0309-non-reasoning
+#     language: sv
+#     temperature: 1.0       # 0-2, higher is more chaotic
+#     dossier_enabled: true  # remember roastable facts about people
+#     dossier_retention_days: 365
+#     system_prompt: ""      # leave blank to use the built-in unhinged persona
