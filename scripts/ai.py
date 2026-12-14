@@ -154,6 +154,22 @@ HISTORY_MAX_ASSISTANT_TURNS = 3
 # Repetition guard: compare a new reply with this many recent bot lines.
 REPEAT_LOOKBACK = 8
 REPEAT_SIMILARITY = 0.6
+# Motif ban list: words/phrases that show up in this many of the bot's recent
+# replies are listed as "overused" in the next prompt.
+OVERUSED_LOOKBACK = 12
+OVERUSED_MIN_REPLIES = 3
+OVERUSED_MAX_ITEMS = 14
+_OVERUSED_STOPWORDS = frozenset("""
+a an the and or but if then so than that this these those there here is are was were be been
+being am do does did done have has had having will would can could should shall may might must
+i me my mine you your yours u ur he him his she her it its we us our they them their what who
+whom which when where why how all any both each few more most other some such no nor not only
+own same too very just now still again also even ever never always really already yet about
+above after before below between into through during over under up down out off on in at by for
+from of to with as like get got go going gone im youre dont cant wont isnt aint thats lol lmao
+another instead while because every gonna wanna nah yeah yes ok okay rn u2 att och det som en ett är var jag du han hon vi ni de den inte med
+för på av till har hade kan ska vill bara nu här där så men eller om när vad hur varför fan
+""".split())
 
 CHANNEL_LOG_MAXLEN = 300
 
@@ -169,11 +185,16 @@ DOSSIER_MIN_INTERVAL = 120
 DOSSIER_MAX_PER_NICK = 30
 DOSSIER_MAX_FACTS_PER_RUN = 8
 DOSSIER_MAX_FACT_LEN = 160
-DOSSIER_PROMPT_PER_NICK = 6
 DOSSIER_PROMPT_MAX_NICKS = 4
 DOSSIER_PROMPT_CHAR_BUDGET = 1400
 DOSSIER_OUTPUT_TOKENS = 400
 DOSSIER_SHOW_MAX = 8
+# Callbacks should be seasoning, not every reply: show only a couple of facts,
+# skip the dossier entirely some of the time, and rotate facts that were shown
+# recently out of the next prompts.
+DOSSIER_PROMPT_PICK = 2
+DOSSIER_SKIP_CHANCE = 0.4
+DOSSIER_RECENT_SHOWN = 16
 
 DEFAULT_PROVIDER = "openai"
 
@@ -407,8 +428,8 @@ _EN_STRINGS = Strings(
     rememberme_done="{nick}: noted. I'm watching you again.",
     dossier_prompt_intro=(
         "Your mental file on people here, from things they said in this channel. "
-        "Bring it up when it lands: callbacks, hypocrisy, old shame, grudges. "
-        "Weave it in naturally, never recite it as a list, don't use it every single time:\n"
+        "Optional ammo: at most one callback per reply, and only if it really lands. Most "
+        "replies should be new material about what was just said. Never recite it as a list:\n"
     ),
     dossier_extract_system=(
         "You keep a petty mental file on IRC regulars. Read the transcript and pull out new, "
@@ -606,9 +627,9 @@ _SV_STRINGS = Strings(
     forgetme_done="{nick}: okej. raderade allt jag hade på dig och slutar anteckna. ({prefix}rememberme för att ångra)",
     rememberme_done="{nick}: noterat. jag håller ögonen på dig igen.",
     dossier_prompt_intro=(
-        "Din mentala akt på folk här, från saker de sagt i kanalen. Dra upp det när det "
-        "sitter: callbacks, hyckleri, gammal skam, agg. Väv in det naturligt, rabbla aldrig "
-        "upp det som en lista och använd det inte varje gång:\n"
+        "Din mentala akt på folk här, från saker de sagt i kanalen. Valfri ammunition: högst "
+        "en callback per svar, och bara om den verkligen sitter. De flesta svar ska vara nytt "
+        "material om det som just sades. Rabbla aldrig upp det som en lista:\n"
     ),
     dossier_extract_system=(
         "Du för en småaktig mental akt på IRC-stammisar. Läs transkriptet och plocka ut nya, "
@@ -820,6 +841,7 @@ class AIState:
     dossier_inflight: set = field(default_factory=set)
     dossier_nicks_cache: Dict[str, set] = field(default_factory=dict)
     dossier_optout: set = field(default_factory=set)
+    dossier_recent: Dict[str, Deque[str]] = field(default_factory=dict)
 
 
 state: Optional[AIState] = None
@@ -1400,6 +1422,26 @@ async def _run_completion(
         else state.settings.model
     )
 
+    previous = _recent_bot_replies(channel, per_conv_key, bot_nick, is_pm)
+    channel_nicks = frozenset(
+        n.lower() for n, _ in (state.channel_log.get(channel.lower(), ()) if not is_pm else ())
+    ) | {bot_nick.lower(), nick.lower()}
+    overused = _overused_phrases(
+        previous if is_pm else _recent_bot_replies_long(channel, bot_nick),
+        frozenset({bot_nick.lower(), nick.lower()}),
+    )
+    if overused and not effective_search:
+        messages = list(messages) + [{
+            "role": "system",
+            "content": (
+                "You've been leaning on these lately and the channel is sick of them: "
+                + ", ".join(overused)
+                + ". Leave them (and the jokes built on them) out this time unless the latest message is "
+                "directly about one; find a new "
+                "angle in what was just said. Same persona, same edge, new material."
+            ),
+        }]
+
     reply: Optional[str] = None
     citations: List[Dict[str, str]] = []
     attempts = state.settings.api_attempts
@@ -1475,8 +1517,7 @@ async def _run_completion(
 
     # Repetition guard. Search answers are cached and may legitimately match.
     if not effective_search:
-        previous = _recent_bot_replies(channel, per_conv_key, bot_nick, is_pm)
-        if _is_repetitive(reply, previous):
+        if _is_repetitive(reply, previous, channel_nicks):
             logger.info("AI reply repeated an earlier one; regenerating (channel=%s)", channel)
             retry_messages = list(messages) + [{
                 "role": "system",
@@ -1498,11 +1539,13 @@ async def _run_completion(
                 logger.warning("Anti-repeat retry failed", exc_info=True)
                 retry_reply = ""
                 retry_citations = []
-            if not retry_reply or _is_repetitive(retry_reply, previous):
-                # Still stuck in a loop: say nothing rather than spam the same line.
-                logger.info("AI retry still repetitive; staying quiet (channel=%s)", channel)
-                return
-            reply, citations = retry_reply, retry_citations
+            # Never go silent over this: send the retry unless it is empty or
+            # even closer to old replies than the first draft.
+            if retry_reply and (
+                not _is_repetitive(retry_reply, previous, channel_nicks)
+                or _max_similarity(retry_reply, previous) <= _max_similarity(reply, previous)
+            ):
+                reply, citations = retry_reply, retry_citations
 
     reply = " ".join(line.strip() for line in reply.splitlines() if line.strip())
     reply = re.sub(r"\s*\[\d+\]", "", reply)
@@ -1996,38 +2039,94 @@ def _recent_bot_replies(
     return entries[-REPEAT_LOOKBACK:]
 
 
+def _recent_bot_replies_long(channel: str, bot_nick: str) -> List[str]:
+    """Bot lines in a channel over a longer window, for the overused list."""
+    assert state is not None
+    from_log = [
+        t for n, t in state.channel_log.get(channel.lower(), ())
+        if n.lower() == bot_nick.lower()
+    ]
+    if len(from_log) >= OVERUSED_LOOKBACK:
+        return from_log[-OVERUSED_LOOKBACK:]
+    # Shortly after a restart the in-memory log is thin; top up from the DB.
+    stored = _db_get_recent_assistant(channel.lower(), OVERUSED_LOOKBACK)
+    merged = [t for t in stored if t not in from_log] + from_log
+    return merged[-OVERUSED_LOOKBACK:]
+
+
 def _repeat_words(text: str) -> List[str]:
     return re.findall(r"\w+", text.lower())
 
 
-def _is_repetitive(reply: str, previous: List[str]) -> bool:
-    """True when `reply` copies an earlier reply or its opener+sign-off template."""
+def _max_similarity(reply: str, previous: List[str]) -> float:
     from difflib import SequenceMatcher
 
+    norm = " ".join(_repeat_words(reply))
+    best = 0.0
+    for prev in previous:
+        prev_norm = " ".join(_repeat_words(prev))
+        if norm and prev_norm:
+            best = max(best, SequenceMatcher(None, norm, prev_norm).ratio())
+    return best
+
+
+def _frame_words(text: str, ignore: frozenset) -> List[str]:
+    """Words for the opener/sign-off check, minus nicks and bare numbers, so
+    "rekku ... <3" and "stooge ... <3" don't count as the same template."""
+    return [w for w in _repeat_words(text) if w not in ignore and not w.isdigit()]
+
+
+def _is_repetitive(
+    reply: str, previous: List[str], ignore: frozenset = frozenset()
+) -> bool:
+    """True when `reply` copies an earlier reply or a recurring opener+sign-off
+    template ("lmao <nick> ... next.")."""
     words = _repeat_words(reply)
     if not words:
         return False
     norm = " ".join(words)
     for prev in previous:
-        prev_words = _repeat_words(prev)
-        if not prev_words:
-            continue
-        prev_norm = " ".join(prev_words)
-        if norm == prev_norm:
+        if " ".join(_repeat_words(prev)) == norm:
             return True
-        if len(words) >= 6 and SequenceMatcher(None, norm, prev_norm).ratio() >= REPEAT_SIMILARITY:
-            return True
-    # Same opening word and same closing word across several recent replies is
-    # a template ("lmao <nick> ... next.").
-    if len(words) >= 6:
+    if len(words) >= 6 and _max_similarity(reply, previous) >= REPEAT_SIMILARITY:
+        return True
+    frame = _frame_words(reply, ignore)
+    if len(frame) >= 6:
         same_frame = sum(
             1 for prev in previous
-            if len(pw := _repeat_words(prev)) >= 6
-            and pw[0] == words[0] and pw[-1] == words[-1]
+            if len(pw := _frame_words(prev, ignore)) >= 6
+            and pw[0] == frame[0] and pw[-1] == frame[-1]
         )
-        if same_frame >= 1:
+        # One match can be chance; two is a template.
+        if same_frame >= 2:
             return True
     return False
+
+
+def _overused_phrases(previous: List[str], ignore: frozenset) -> List[str]:
+    """Words and two-word phrases that keep showing up across the bot's recent
+    replies: the running jokes it is wearing out."""
+    from collections import Counter
+
+    word_counts: Counter = Counter()
+    pair_counts: Counter = Counter()
+    for text in previous[-OVERUSED_LOOKBACK:]:
+        words = [w for w in _repeat_words(text) if not w.isdigit()]
+        keep = [
+            w if (len(w) >= 3 and w not in _OVERUSED_STOPWORDS and w not in ignore) else None
+            for w in words
+        ]
+        word_counts.update({w for w in keep if w})
+        pair_counts.update({
+            f"{a} {b}" for a, b in zip(keep, keep[1:]) if a and b
+        })
+    pairs = [p for p, c in pair_counts.most_common() if c >= OVERUSED_MIN_REPLIES]
+    in_pairs = {w for p in pairs for w in p.split()}
+    singles = [
+        w for w, c in word_counts.most_common()
+        if c >= OVERUSED_MIN_REPLIES and w not in in_pairs
+    ]
+    return (pairs + singles)[:OVERUSED_MAX_ITEMS]
 
 
 def _build_memory_messages(channel: str, bundle: LanguageBundle) -> List[Dict[str, str]]:
@@ -2090,18 +2189,23 @@ def _build_dossier_messages(
     ordered = ordered[:DOSSIER_PROMPT_MAX_NICKS]
     if not ordered:
         return []
+    if random.random() < DOSSIER_SKIP_CHANCE:
+        return []
     known = _db_get_dossier(channel, ordered)
+    recent = state.dossier_recent.setdefault(
+        channel.lower(), deque(maxlen=DOSSIER_RECENT_SHOWN)
+    )
     lines: List[str] = []
     used = 0
     for key in ordered:
         facts = known.get(key)
         if not facts:
             continue
-        half = DOSSIER_PROMPT_PER_NICK // 2
-        newest = facts[-half:]
-        older = facts[:-half]
-        picked = random.sample(older, min(len(older), DOSSIER_PROMPT_PER_NICK - len(newest)))
-        line = f"- {key}: " + "; ".join(picked + newest)
+        # Prefer facts that weren't shown lately; fall back to any.
+        fresh = [f for f in facts if f not in recent] or list(facts)
+        picked = random.sample(fresh, min(len(fresh), DOSSIER_PROMPT_PICK))
+        recent.extend(picked)
+        line = f"- {key}: " + "; ".join(picked)
         if used + len(line) > DOSSIER_PROMPT_CHAR_BUDGET and lines:
             break
         lines.append(line)
@@ -3094,6 +3198,21 @@ def _db_add_turn(nick: str, role: str, text: str, source: Optional[str]) -> None
             conn.commit()
     except Exception:
         logger.exception("Failed to write AI DB entry")
+
+
+def _db_get_recent_assistant(source: str, limit: int) -> List[str]:
+    if state is None or state.db_path is None:
+        return []
+    try:
+        with _db_conn() as conn:
+            rows = conn.execute(
+                "SELECT text FROM ai_user_history "
+                "WHERE source = ? AND role = 'assistant' ORDER BY id DESC LIMIT ?",
+                (source, limit),
+            ).fetchall()
+            return list(reversed([r[0] for r in rows]))
+    except Exception:
+        return []
 
 
 def _db_get_recent(

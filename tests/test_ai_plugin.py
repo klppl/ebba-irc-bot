@@ -605,6 +605,10 @@ class DossierTests(unittest.IsolatedAsyncioTestCase):
             db_path=Path(self.temp_dir.name) / "ai.sqlite3",
         )
         ai._init_db()
+        # The prompt skips the dossier at random; make it deterministic here.
+        skip = mock.patch.object(ai, "DOSSIER_SKIP_CHANCE", 0.0)
+        skip.start()
+        self.addCleanup(skip.stop)
 
     async def asyncTearDown(self):
         if ai.state is not None:
@@ -660,6 +664,18 @@ class DossierTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("alex: lost an argument", content)
         self.assertNotIn("kim", content)
         self.assertLess(content.index("sam:"), content.index("alex:"))
+
+    def test_prompt_rotates_facts_and_caps_per_nick(self):
+        facts = [("sam", f"fact number {i}") for i in range(6)]
+        ai._db_add_dossier_facts("#room", facts)
+        seen = []
+        for _ in range(3):
+            msgs = ai._build_dossier_messages("#room", ["sam"], ai._EN_BUNDLE)
+            shown = [f for _, f in facts if f in msgs[0]["content"]]
+            self.assertEqual(len(shown), ai.DOSSIER_PROMPT_PICK)
+            seen.extend(shown)
+        # Three prompts of two facts each cover all six without repeats.
+        self.assertEqual(len(set(seen)), 6)
 
     async def test_forgetme_wipes_and_blocks_new_facts(self):
         class Bot:
@@ -737,6 +753,7 @@ class RepetitionGuardTests(unittest.TestCase):
     def test_detects_template_and_near_duplicates(self):
         prev = [
             "lmao rekku still lying about that mirror like his high fat cope hides the gut. next.",
+            "lmao stooge begging for the link again like a broken record. next.",
         ]
         self.assertTrue(ai._is_repetitive(prev[0], prev))
         self.assertTrue(ai._is_repetitive(
@@ -746,6 +763,38 @@ class RepetitionGuardTests(unittest.TestCase):
             "phones have had front cameras since 2003, fair point rekku", prev
         ))
         self.assertFalse(ai._is_repetitive("lol", prev))
+
+    def test_template_needs_two_matches_and_ignores_nicks(self):
+        prev = [
+            "rekku you sad gym rat go post another squat video cutie <3",
+            "stooge your tea opinions are a war crime honestly babe <3",
+        ]
+        nicks = frozenset({"rekku", "stooge", "olli"})
+        # Starts with a nick and ends in <3 like the others: not a template.
+        self.assertFalse(ai._is_repetitive(
+            "olli nobody asked about your crypto bags but go on <3", prev, nicks
+        ))
+        lmao = [
+            "lmao rekku still crying about the mirror pic forever. next.",
+            "lmao alx asking for the same joke again like always. next.",
+        ]
+        self.assertTrue(ai._is_repetitive(
+            "lmao olli thinks his portfolio is diversified at all. next.", lmao, nicks
+        ))
+
+    def test_overused_phrases_finds_running_jokes(self):
+        prev = [
+            "stooge you 85kg haptic dick simp go drink lemonmilk",
+            "the haptic dick remote again stooge? sad 85kg energy",
+            "go hunt your gutpic, haptic dick dreamer, 85kg of cope",
+            "fresh take about the weather in gothenburg",
+        ]
+        overused = ai._overused_phrases(prev, frozenset({"stooge"}))
+        self.assertIn("haptic dick", overused)
+        self.assertIn("85kg", overused)
+        self.assertNotIn("haptic", overused)
+        self.assertNotIn("stooge", overused)
+        self.assertNotIn("weather", overused)
 
     def test_cap_assistant_turns_keeps_newest(self):
         turns = [("ebba", f"r{i}") if i % 2 else ("bob", f"u{i}") for i in range(10)]
